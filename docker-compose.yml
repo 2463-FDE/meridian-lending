@@ -5,7 +5,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-meridian}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meridian_dev_pw_2024}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set — copy .env.example to .env and set it (no committed default; see docs/security-remediation-2026-07.md)}
       POSTGRES_DB: ${POSTGRES_DB:-meridian}
     ports:
       - "5432:5432"
@@ -31,8 +31,36 @@ services:
   origination-service:
     build: ./services/origination-service
     env_file: .env
-    ports:
-      - "8001:8001"
+    environment:
+      # LLM credential is injected from the HOST shell at `compose up` time and
+      # is NOT written into the committed .env. If unset it stays empty here; the
+      # app fails loud (load_llm_config raises LLMConfigError) when the LLM
+      # feature is enabled. Never add CLAUDE_API_KEY (or AWS Bedrock creds) to
+      # the committed .env — put them in your shell or an untracked .env.local.
+      CLAUDE_API_KEY: ${CLAUDE_API_KEY:-}
+      # provider=bedrock routes through Amazon Bedrock instead; AWS creds only
+      # (same host-env-only rule — never write these into the committed .env).
+      CLAUDE_PROVIDER: ${CLAUDE_PROVIDER:-anthropic}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_BEARER_TOKEN_BEDROCK: ${AWS_BEARER_TOKEN_BEDROCK:-}
+      # LangSmith tracing — opt-in, no-op unless LANGSMITH_TRACING=true. Key is
+      # host-env-only, same rule as CLAUDE_API_KEY above.
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-2463-FDE}
+      # Adds prompt/response CONTENT to the traces above. Non-production only —
+      # the prompt keeps loan amount, income, employment tenure and purpose by
+      # design. Default "false", and only the exact string "true" enables it.
+      LLM_TRACE_CONTENT: ${LLM_TRACE_CONTENT:-false}
+    # Internal-only (PR review): NOT host-published. The gateway (:8000) is the sole
+    # trust boundary — downstream services trust the forwarded X-User-Role/X-User-Id,
+    # so a direct host hit on this port would let a caller forge officer identity and
+    # bypass the assistant's officer gate. Reachable service-to-service by name on the
+    # compose network; `expose` documents the container port without publishing it.
+    expose:
+      - "8001"
     depends_on:
       postgres:
         condition: service_healthy
@@ -51,8 +79,9 @@ services:
   servicing-service:
     build: ./services/servicing-service
     env_file: .env
-    ports:
-      - "8002:8002"
+    # Internal-only — gateway is the sole trust boundary (see origination-service).
+    expose:
+      - "8002"
     depends_on:
       postgres:
         condition: service_healthy
@@ -70,8 +99,9 @@ services:
   kyc-service:
     build: ./services/kyc-service
     env_file: .env
-    ports:
-      - "8003:8003"
+    # Internal-only — gateway is the sole trust boundary (see origination-service).
+    expose:
+      - "8003"
     depends_on:
       postgres:
         condition: service_healthy
@@ -88,8 +118,9 @@ services:
   decision-service:
     build: ./services/decision-service
     env_file: .env
-    ports:
-      - "8004:8004"
+    # Internal-only — gateway is the sole trust boundary (see origination-service).
+    expose:
+      - "8004"
     depends_on:
       postgres:
         condition: service_healthy
@@ -106,8 +137,9 @@ services:
   disclosure-service:
     build: ./services/disclosure-service
     env_file: .env
-    ports:
-      - "8005:8005"
+    # Internal-only — gateway is the sole trust boundary (see origination-service).
+    expose:
+      - "8005"
     depends_on:
       postgres:
         condition: service_healthy
@@ -125,8 +157,9 @@ services:
   payment-service:
     build: ./services/payment-service
     env_file: .env
-    ports:
-      - "8006:8006"
+    # Internal-only — gateway is the sole trust boundary (see origination-service).
+    expose:
+      - "8006"
     depends_on:
       postgres:
         condition: service_healthy
@@ -145,6 +178,18 @@ services:
   gateway:
     build: ./services/gateway
     env_file: .env
+    environment:
+      # Resume cookie Secure flag. Defaults to true (PR #7 review): a compose-based real deploy
+      # that does not set COOKIE_SECURE inherits the Secure default, so the resume-session
+      # capability is never sent over plain HTTP. The local http demo relaxes it explicitly in
+      # docker-compose.demo.yml (or export COOKIE_SECURE=false), NOT here in the base file.
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      # Browser origin allowed to send credentialed (cookie) resume requests. Credentialed CORS
+      # rejects any other origin, so a real deploy MUST set its portal origin (via .env / host
+      # env) -- pinning localhost here would make CORS reject the deployed portal, breaking
+      # resume from submit through decision/offer/accept (PR #7 review). Pass the deployment
+      # value through, defaulting to localhost only when unset (local dev).
+      PORTAL_ORIGIN: "${PORTAL_ORIGIN:-http://localhost:3000}"
     ports:
       - "8000:8000"
     depends_on:

@@ -78,6 +78,23 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+// FastAPI details are usually strings, but the disclosure pipeline returns a structured
+// one ({status, reason, attempts, ...}) so the officer learns WHICH gate refused. String()
+// on that object renders "[object Object]" — the one message that tells nobody anything.
+function detailText(detail: unknown, status: number): string {
+  if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object") {
+    const reason = (detail as { reason?: unknown }).reason;
+    if (typeof reason === "string") return reason.replace(/_/g, " ");
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return `Request failed (${status})`;
+    }
+  }
+  return `Request failed (${status})`;
+}
+
 async function parse(res: Response) {
   const text = await res.text();
   let data: unknown = null;
@@ -91,7 +108,7 @@ async function parse(res: Response) {
   if (!res.ok) {
     const detail =
       data && typeof data === "object" && "detail" in data
-        ? String((data as { detail: unknown }).detail)
+        ? detailText((data as { detail: unknown }).detail, res.status)
         : typeof data === "string" && data
           ? data
           : `Request failed (${res.status})`;
@@ -100,19 +117,32 @@ async function parse(res: Response) {
   return data;
 }
 
-export async function apiGet(path: string) {
+// credentials:"include" sends the gateway's HttpOnly resume cookie (ADR 0010 Phase B):
+// the anonymous continuation token is no longer a client-held header, so the browser must
+// carry the cookie for the gateway to re-attach the token server-side.
+export async function apiGet(path: string, headers?: Record<string, string>) {
   const res = await fetch(`${GATEWAY_URL}${path}`, {
     cache: "no-store",
-    headers: { ...authHeaders() },
+    credentials: "include",
+    headers: { ...authHeaders(), ...(headers || {}) },
   });
   return parse(res);
 }
 
-export async function apiPost(path: string, body?: unknown) {
+export async function apiPost(
+  path: string,
+  body?: unknown,
+  headers?: Record<string, string>,
+) {
   const res = await fetch(`${GATEWAY_URL}${path}`, {
     method: "POST",
     cache: "no-store",
-    headers: { "Content-Type": "application/json", ...authHeaders() },
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders(),
+      ...(headers || {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   return parse(res);
@@ -122,6 +152,7 @@ export async function apiDelete(path: string) {
   const res = await fetch(`${GATEWAY_URL}${path}`, {
     method: "DELETE",
     cache: "no-store",
+    credentials: "include",
     headers: { ...authHeaders() },
   });
   return parse(res);

@@ -1,0 +1,747 @@
+"""DB readiness regression.
+
+An unset, passwordless, placeholder, or stale/drifted DATABASE_URL must read as
+misconfigured so /health can report unhealthy instead of connecting
+unauthenticated or failing auth at first query. Covers the passwordless DSN
+(meridian:@postgres) the secret purge left behind and the shipped placeholder.
+"""
+
+import threading
+import time
+
+import pytest
+
+from app import config
+
+
+@pytest.fixture(autouse=True)
+def _reset_probe_cache():
+    # database_reachable caches its result; reset around every test so the probe
+    # stubs below are observed fresh and cases don't leak into each other.
+    config.reset_database_probe_cache()
+    yield
+    config.reset_database_probe_cache()
+
+
+def test_unset_database_url_is_misconfigured(monkeypatch):
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    assert config.database_url_configured() is False
+    assert "DATABASE_URL" in config.missing_required_secrets()
+
+
+def test_passwordless_database_url_is_misconfigured(monkeypatch):
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:@postgres:5432/meridian"
+    )
+    assert config.database_url_configured() is False
+    assert "DATABASE_URL" in config.missing_required_secrets()
+
+
+def test_placeholder_database_url_is_misconfigured(monkeypatch):
+    # The .env.example placeholder has a non-empty password string but is not a
+    # real credential — it must not read as healthy.
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    monkeypatch.setattr(
+        config,
+        "DATABASE_URL",
+        "postgresql://meridian:REPLACE_WITH_POSTGRES_PASSWORD@postgres:5432/meridian",
+    )
+    assert config.database_url_configured() is False
+    assert "DATABASE_URL" in config.missing_required_secrets()
+
+
+def test_stale_password_rejected_against_postgres_password(monkeypatch):
+    # DSN password drifted from POSTGRES_PASSWORD (source of truth) -> caught
+    # without a DB round trip.
+    monkeypatch.setenv("POSTGRES_PASSWORD", "the_real_pw")
+    monkeypatch.setattr(
+        config,
+        "DATABASE_URL",
+        "postgresql://meridian:stale_old_pw@postgres:5432/meridian",
+    )
+    assert config.database_url_configured() is False
+    assert "DATABASE_URL" in config.missing_required_secrets()
+
+
+def test_password_matching_postgres_password_is_ok(monkeypatch):
+    monkeypatch.setenv("POSTGRES_PASSWORD", "the_real_pw")
+    monkeypatch.setattr(
+        config,
+        "DATABASE_URL",
+        "postgresql://meridian:the_real_pw@postgres:5432/meridian",
+    )
+    assert config.database_url_configured() is True
+    assert "DATABASE_URL" not in config.missing_required_secrets()
+
+
+def test_password_bearing_database_url_is_ok(monkeypatch):
+    # No POSTGRES_PASSWORD reference (e.g. external managed DB) -> a real,
+    # non-placeholder password is accepted.
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    assert config.database_url_configured() is True
+    assert "DATABASE_URL" not in config.missing_required_secrets()
+
+
+def test_url_encoded_reserved_char_password_is_ok(monkeypatch):
+    # A password with reserved URL chars must be percent-encoded in the DSN
+    # (p@ss/word:1 -> p%40ss%2Fword%3A1); the gate must decode before comparing
+    # to POSTGRES_PASSWORD, else a valid password is falsely flagged stale.
+    monkeypatch.setenv("POSTGRES_PASSWORD", "p@ss/word:1")
+    monkeypatch.setattr(
+        config,
+        "DATABASE_URL",
+        "postgresql://meridian:p%40ss%2Fword%3A1@postgres:5432/meridian",
+    )
+    assert config.database_url_configured() is True
+    assert "DATABASE_URL" not in config.missing_required_secrets()
+
+
+# --- Live connectivity probe (database_reachable) --------------------------
+# The config gate above cannot prove a password authenticates. database_reachable
+# opens a bounded connection and runs SELECT 1; these tests stub psycopg2.connect
+# so no real database is required.
+
+
+# How Postgres 16 renders the intended ck_applicants_dob_readable definition (verified
+# against pg_get_constraintdef on postgres:16-alpine): the source's DATE '0001-01-01'
+# comes back as a ::date cast with the deparser's own parentheses. The fully-ready fakes
+# below answer the definition rung with this so they model a correctly-migrated volume.
+READABLE_DOB_CONSTRAINT_DEF = (
+    "CHECK (((dob IS NULL) OR ((dob >= '0001-01-01'::date) "
+    "AND (dob <= '9999-12-31'::date))))"
+)
+
+
+class _FakeCursor:
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql="", *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "pg_get_constraintdef" in self._last:
+            return (READABLE_DOB_CONSTRAINT_DEF,)
+        return (1,)
+
+
+class _FakeConn:
+    def __init__(self):
+        self.closed_flag = False
+
+    def cursor(self):
+        return _FakeCursor()
+
+    def close(self):
+        self.closed_flag = True
+
+
+def test_probe_ok_when_connection_succeeds(monkeypatch):
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(config.psycopg2, "connect", lambda *a, **k: _FakeConn())
+    ok, err = config.database_reachable()
+    assert ok is True
+    assert err is None
+
+
+def test_probe_fails_on_wrong_password_without_postgres_password(monkeypatch):
+    # The documented residual the config gate cannot catch: a real, non-placeholder
+    # DSN password with no POSTGRES_PASSWORD to compare against. database_url_configured
+    # accepts it; only the live probe detects that it does not authenticate.
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:wrong_pw@postgres:5432/meridian"
+    )
+    assert config.database_url_configured() is True  # config gate cannot tell
+
+    def _auth_fail(*a, **k):
+        raise config.psycopg2.OperationalError("password authentication failed")
+
+    monkeypatch.setattr(config.psycopg2, "connect", _auth_fail)
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "OperationalError"  # class name only — no DSN/password leak
+
+
+class _SchemaMissingCursor:
+    """Connects and answers SELECT 1, but reports the required schema absent — the
+    unmigrated-volume case (applications.monthly_debt not yet applied)."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        return None if "information_schema" in self._last else (1,)
+
+
+class _SchemaMissingConn:
+    def cursor(self):
+        return _SchemaMissingCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_schema_not_migrated(monkeypatch):
+    # PR review: a reachable DB whose volume predates 0006 would 500 the decision path
+    # on the monthly_debt SELECT. The probe must report readiness FALSE, naming the
+    # missing column, so /health shows unhealthy instead of a silent decisioning break.
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _SchemaMissingConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:applications.monthly_debt"
+
+
+class _LoansIndexMissingCursor:
+    """Column present but the uq_loans_app unique index absent — a partially-applied
+    migration that would let concurrent accepts board duplicate loans (PR review)."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        # information_schema (monthly_debt column) passes; pg_indexes (index) fails.
+        return None if "pg_indexes" in self._last else (1,)
+
+
+class _LoansIndexMissingConn:
+    def cursor(self):
+        return _LoansIndexMissingCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_loans_unique_index_missing(monkeypatch):
+    # PR review: idempotent boarding relies on uq_loans_app; a partially-applied
+    # migration with the loans table but no index would let concurrent accepts board
+    # duplicate loans. Readiness must fail on that state, naming the missing index.
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _LoansIndexMissingConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:uq_loans_app"
+
+
+class _ContinuationTokenMissingCursor:
+    """monthly_debt column + uq_loans_app index present, but the ADR 0010 Phase B
+    continuation_token column absent -- a volume predating migration 0008, on which submit
+    could not issue a token and anonymous apply would silently break."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "continuation_token" in self._last:
+            return None
+        return (1,)
+
+
+class _ContinuationTokenMissingConn:
+    def cursor(self):
+        return _ContinuationTokenMissingCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_continuation_token_column_missing(monkeypatch):
+    # PR review: the public apply flow authorizes on applications.continuation_token; a
+    # volume without the column must report unhealthy, naming it, not 500 submit silently.
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _ContinuationTokenMissingConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:applications.continuation_token"
+
+
+class _ExpiresAtMissingCursor:
+    """continuation_token present but continuation_token_expires_at absent -- a volume
+    predating migration 0009, on which authz's token SELECT and submit's INSERT would 500
+    while /health looked fine (PR #7 review)."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "'continuation_token_expires_at'" in self._last:
+            return None
+        return (1,)
+
+
+class _ExpiresAtMissingConn:
+    def cursor(self):
+        return _ExpiresAtMissingCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_continuation_token_expires_at_column_missing(monkeypatch):
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _ExpiresAtMissingConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:applications.continuation_token_expires_at"
+
+
+class _DobConstraintMissingCursor:
+    """Every earlier rung satisfied, but migration 0011's ck_applicants_dob_readable absent --
+    a volume on which an out-of-range applicants.dob can still be stored, and on which any
+    already-stored one is unproven (PR review)."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "pg_constraint" in self._last:
+            return None
+        return (1,)
+
+
+class _DobConstraintMissingConn:
+    def cursor(self):
+        return _DobConstraintMissingCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_dob_readable_constraint_missing(monkeypatch):
+    # PR review: applicants.dob is a DATE reaching year 294276 while Python's date stops at
+    # 9999, so an out-of-range value stores fine and then raises during ORM hydration. Because
+    # Application.applicant is lazy="joined", that breaks the officer list and the detail view
+    # over ONE row. Readiness must fail on a volume without the constraint that both prevents
+    # a new one and proves no existing row violates it.
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _DobConstraintMissingConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:ck_applicants_dob_readable"
+
+
+class _DobConstraintNotValidatedCursor:
+    """The constraint exists under the right name but was added NOT VALID -- installed for
+    future writes while explicitly NOT checking the rows already stored."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "pg_constraint" in self._last:
+            # Models a real NOT VALID constraint: a convalidated-filtered lookup finds
+            # nothing, while a name-only lookup still matches the row.
+            return None if "convalidated" in self._last else (1,)
+        return (1,)
+
+
+class _DobConstraintNotValidatedConn:
+    def cursor(self):
+        return _DobConstraintNotValidatedCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_dob_constraint_is_not_validated(monkeypatch):
+    # The reason no separate row-scanner exists is that a VALIDATED check cannot be created
+    # while a violating row is present, so the constraint's presence proves the stored rows
+    # are readable. ADD CONSTRAINT ... NOT VALID breaks exactly that inference: it guards new
+    # writes and leaves an existing unreadable dob in place. Readiness must therefore require
+    # convalidated -- a name-only lookup would report ready on the one volume this rung exists
+    # to catch.
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _DobConstraintNotValidatedConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:ck_applicants_dob_readable"
+
+
+class _DobConstraintDriftedCursor:
+    """A VALIDATED CHECK on applicants under the right name, but with a WEAKER expression --
+    the constraint drifted, or was hand-created before the migration ran. Here it bounds only
+    the lower end, so year 21990 still stores."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql="", *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "pg_get_constraintdef" in self._last:
+            return ("CHECK ((dob IS NULL) OR (dob >= '0001-01-01'::date))",)
+        return (1,)
+
+
+class _DobConstraintDriftedConn:
+    def cursor(self):
+        return _DobConstraintDriftedCursor()
+
+    def close(self):
+        pass
+
+
+def test_probe_fails_when_dob_constraint_definition_drifted(monkeypatch):
+    # PR review: the name proves nothing on its own. Migration 0011 swallows duplicate_object,
+    # and the constraint is also declared by db/init/001_schema.sql, so a same-named constraint
+    # with a weaker expression makes the migration skip -- while the DATE column still accepts a
+    # dob outside Python's range and the officer queue still breaks on hydration. Readiness must
+    # compare the DEFINITION and fail on drift, under its own reason.
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(
+        config.psycopg2, "connect", lambda *a, **k: _DobConstraintDriftedConn()
+    )
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:ck_applicants_dob_readable:definition"
+
+
+def test_probe_ready_on_canonical_constraint_definition(monkeypatch):
+    # The other direction: the intended definition, as Postgres renders it, must read ready --
+    # the drift check must not reject a correctly-migrated volume over deparsed casts or
+    # parenthesisation (DATE '0001-01-01' comes back as '0001-01-01'::date).
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(config.psycopg2, "connect", lambda *a, **k: _FakeConn())
+    assert config.database_reachable() == (True, None)
+    # Guard the constant itself: if the expected definition is edited, the fake above must
+    # still be the definition the migration and the init DDL actually install.
+    assert (
+        config._normalize_constraint_def(READABLE_DOB_CONSTRAINT_DEF)
+        == config._DOB_READABLE_EXPECTED_DEF
+    )
+
+
+# --- ck_applicants_dob_readable must live in the CANONICAL init schema ---------------
+# Same rung as the disclosure-service uq_offers_app regression: nothing applies
+# db/migrations/ on `make up`, so a constraint that exists only in migration 0011 is absent
+# on a default deploy -- leaving the readiness rung permanently unhealthy and the DATE column
+# unguarded. It must be declared by db/init/001_schema.sql too.
+
+
+def test_dob_readable_constraint_is_in_canonical_init_schema():
+    from pathlib import Path
+
+    schema = Path(__file__).resolve().parents[3] / "db" / "init" / "001_schema.sql"
+    text = schema.read_text()
+    assert "uq_loans_app" in text, "parity anchor missing -- test path is wrong"
+    assert "ck_applicants_dob_readable" in text, (
+        "ck_applicants_dob_readable is not declared by db/init/001_schema.sql -- a default "
+        "`make up` deploy runs with no storage guard on applicants.dob, so an out-of-range "
+        "date can still break the officer queue during ORM hydration"
+    )
+    # The two declaration sites must agree on the BOUNDS, not just the name (PR review).
+    # Readiness compares the installed definition against _DOB_READABLE_EXPECTED_DEF, so an
+    # init DDL that drifts from migration 0011 leaves a fresh `make up` volume permanently
+    # reporting schema_not_ready:ck_applicants_dob_readable:definition.
+    declaration = text.split("ck_applicants_dob_readable", 1)[1].split(");", 1)[0]
+    for bound in ("0001-01-01", "9999-12-31"):
+        assert bound in declaration, (
+            f"db/init/001_schema.sql declares ck_applicants_dob_readable without the {bound} "
+            "bound -- it has drifted from db/migrations/0011_applicants_dob_readable.sql and "
+            "from config._DOB_READABLE_EXPECTED_DEF, so a fresh volume reads not-ready"
+        )
+
+
+class _DocumentBodyMissingCursor:
+    """Every earlier rung present but disclosures.document_body absent -- a volume that ran
+    migration 0012 (the table) and not 0013 (the column). `accept_offer` selects it to decide
+    whether the delivered disclosure actually has a stored document, so that SELECT would 500
+    the boarding path while /health looked fine.
+
+    The ck_applicants_dob_readable rung runs BEFORE this one, so answering it with the
+    canonical definition is what makes this fake the 0012-not-0013 volume the docstring
+    claims: without that, the probe would fail one rung earlier and the assertion below
+    would pass for the wrong reason."""
+
+    def __init__(self):
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql="", *a, **k):
+        self._last = sql
+
+    def fetchone(self):
+        if "pg_get_constraintdef" in self._last:
+            return (READABLE_DOB_CONSTRAINT_DEF,)
+        if "'document_body'" in self._last:
+            return None
+        return (1,)
+
+
+class _DocumentBodyMissingConn:
+    def cursor(self):
+        return _DocumentBodyMissingCursor()
+
+    def close(self):
+        pass
+
+
+class _DocumentBodyWrongTypeCursor(_DocumentBodyMissingCursor):
+    """The column exists under the right name and the wrong type. `ADD COLUMN IF NOT EXISTS`
+    swallows a same-named column of any type, so a name-only rung reports ready over a TEXT
+    stand-in — against which the boarding gate's `<> 'null'::jsonb` is a type error."""
+
+    def fetchone(self):
+        if "pg_get_constraintdef" in self._last:
+            return (READABLE_DOB_CONSTRAINT_DEF,)
+        if "'document_body'" in self._last and "jsonb" in self._last:
+            return None
+        return (1,)
+
+
+class _DocumentBodyWrongTypeConn:
+    def cursor(self):
+        return _DocumentBodyWrongTypeCursor()
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "conn_cls",
+    [_DocumentBodyMissingConn, _DocumentBodyWrongTypeConn],
+)
+def test_probe_fails_when_disclosure_document_body_is_not_ready(monkeypatch, conn_cls):
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(config.psycopg2, "connect", lambda *a, **k: conn_cls())
+    ok, err = config.database_reachable()
+    assert ok is False
+    assert err == "schema_not_ready:disclosures.document_body"
+
+
+def test_probe_false_when_database_url_unset(monkeypatch):
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    ok, err = config.database_reachable()
+    assert ok is False
+
+
+def test_probe_passes_bounded_timeouts_and_closes(monkeypatch):
+    captured = {}
+    conn = _FakeConn()
+
+    def _capture(dsn, **kwargs):
+        captured.update(kwargs)
+        return conn
+
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(config.psycopg2, "connect", _capture)
+    config.database_reachable()
+    assert captured["connect_timeout"] >= 1
+    assert "statement_timeout" in captured["options"]
+    assert conn.closed_flag is True  # connection is always closed
+
+
+def test_probe_result_is_cached_within_ttl(monkeypatch):
+    # /health must not open a Postgres connection per request. Two calls within the
+    # TTL must reuse one connection — the DoS-amplifier fix.
+    calls = {"n": 0}
+
+    def _count(*a, **k):
+        calls["n"] += 1
+        return _FakeConn()
+
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(config.psycopg2, "connect", _count)
+    config.database_reachable()
+    config.database_reachable()
+    assert calls["n"] == 1  # second call served from cache, no new connection
+
+
+def test_probe_single_flight_under_concurrent_misses(monkeypatch):
+    # N threads hit a cold cache simultaneously; single-flight must collapse them
+    # to ONE psycopg2.connect, not one connection per request (the /health-flood fix).
+    calls = {"n": 0}
+    count_lock = threading.Lock()
+    barrier = threading.Barrier(8)
+
+    def _slow_connect(*a, **k):
+        with count_lock:
+            calls["n"] += 1
+        time.sleep(0.05)  # hold the probe so all threads pile onto the miss path
+        return _FakeConn()
+
+    monkeypatch.setattr(
+        config, "DATABASE_URL", "postgresql://meridian:s3cret@postgres:5432/meridian"
+    )
+    monkeypatch.setattr(config.psycopg2, "connect", _slow_connect)
+
+    results = []
+
+    def worker():
+        barrier.wait()  # release all threads at once -> simultaneous cold-cache miss
+        results.append(config.database_reachable())
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert calls["n"] == 1  # exactly one probe despite 8 concurrent misses
+    assert results == [(True, None)] * 8
+
+
+# --- readiness rungs must be satisfiable by this repository's own DDL -------------------
+#
+# PR review: a rung was added for ck_applicants_dob_readable while the CHECK constraint and
+# its migration lived on a different branch. Every database built from this repository then
+# reported schema_not_ready:ck_applicants_dob_readable forever -- /health unhealthy with no
+# shipped migration that could satisfy it. A readiness gate naming an object the repo never
+# creates is not a gate, it is an outage.
+#
+# The probe's own error strings are the list of things it demands, so parse them out rather
+# than maintaining a second hand-written copy that can drift from the SQL above it.
+
+import pathlib
+import re
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_INIT_SCHEMA = _REPO_ROOT / "db" / "init" / "001_schema.sql"
+_CONFIG_SRC = pathlib.Path(config.__file__)
+
+
+def _required_objects() -> list[str]:
+    """Every `schema_not_ready:<object>` the probe can return, as written in config.py."""
+    src = _CONFIG_SRC.read_text()
+    # The literals are split across adjacent string chunks in places, so match the token
+    # inside whatever quoting it lands in rather than assuming one string per rung.
+    return sorted(set(re.findall(r"schema_not_ready:([A-Za-z0-9_.]+)", src)))
+
+
+def test_probe_names_at_least_the_known_rungs():
+    # Guards the parser itself: if the extraction silently returned nothing, the parity
+    # test below would pass vacuously and prove the opposite of what it claims.
+    found = _required_objects()
+    assert "uq_loans_app" in found
+    assert "applications.continuation_token" in found
+    assert len(found) >= 4
+
+
+def test_every_readiness_rung_exists_in_the_init_schema():
+    schema = _INIT_SCHEMA.read_text()
+    missing = []
+    for obj in _required_objects():
+        # `table.column` rungs name a column; bare rungs name a constraint or index. Either
+        # way the identifier has to appear in the authoritative DDL, or no database this
+        # repo builds can ever satisfy the rung.
+        identifier = obj.split(".")[-1]
+        if not re.search(rf"\b{re.escape(identifier)}\b", schema):
+            missing.append(obj)
+    assert not missing, (
+        "readiness rungs name objects absent from db/init/001_schema.sql, so a fresh "
+        f"database can never report ready: {missing}"
+    )

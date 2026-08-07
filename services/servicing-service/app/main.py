@@ -8,16 +8,15 @@ implementation and accept ANY authenticated caller — no role check, no maker-c
 import logging
 import os
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional
 
-from . import balance, delinquency, payments, reconciliation
+from . import balance, config, delinquency, payments, reconciliation
 from .logging_config import get_logger
 from .routers import loans
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = get_logger("servicing")
 
 app = FastAPI(title="Meridian Servicing Service (LSS)", version="2.0.0")
@@ -32,6 +31,18 @@ async def unhandled(request: Request, exc: Exception):
 
 @app.get("/health")
 def health():
+    missing = config.missing_required_secrets()
+    if missing:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "service": "servicing", "missing_secrets": missing},
+        )
+    ok, db_error = config.database_reachable()
+    if not ok:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "service": "servicing", "database_error": db_error},
+        )
     return {"status": "ok", "service": "servicing"}
 
 
@@ -47,6 +58,13 @@ class PaymentIn(BaseModel):
 
 @app.post("/payments")
 def post_payment(body: PaymentIn):
+    # Fail closed without a processor credential: charge() inserts the payment and
+    # mutates the balance, recording a 'captured' payment no processor authorized.
+    if not config.processor_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="payment processor not configured (PROCESSOR_API_KEY unset)",
+        )
     # No idempotency key accepted or checked. Retried POST = second charge. (debt D2)
     return payments.charge(
         body.loan_id, body.pan, body.cvv, body.amount, body.ssn, body.name, body.method
